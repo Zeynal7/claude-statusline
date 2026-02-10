@@ -2,8 +2,6 @@
 
 A rich status line for [Claude Code](https://claude.ai/claude-code) that shows useful context at a glance.
 
-![status line preview](assets/preview.png)
-
 ## What it shows
 
 **Line 1** — Core info with context bar:
