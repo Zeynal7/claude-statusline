@@ -78,18 +78,17 @@ if [[ -n "$cwd" && -d "$cwd" ]]; then
                 sync_status="${ahead} ahead, ${behind} behind"
             fi
         else
-            sync_status="no upstream"
+            sync_status="local"
         fi
 
-        # Build git status string
+        # Build git status string (compact)
         if [[ "$file_count" -eq 0 ]]; then
-            git_status="(0 files uncommitted, ${sync_status})"
+            git_status="(clean, ${sync_status})"
         elif [[ "$file_count" -eq 1 ]]; then
-            # Show the actual filename when only one file is uncommitted
             single_file=$(git -C "$cwd" --no-optional-locks status --porcelain -uall 2>/dev/null | head -1 | sed 's/^...//')
-            git_status="(${single_file} uncommitted, ${sync_status})"
+            git_status="(${single_file}, ${sync_status})"
         else
-            git_status="(${file_count} files uncommitted, ${sync_status})"
+            git_status="(${file_count} changed, ${sync_status})"
         fi
     fi
 fi
@@ -118,7 +117,7 @@ if [[ -n "$transcript_path" && -f "$transcript_path" ]]; then
     # 20k baseline: includes system prompt (~3k), tools (~15k), memory (~300),
     # plus ~2k for git status, env block, XML framing, and other dynamic context
     baseline=20000
-    bar_width=10
+    bar_width=6
 
     if [[ "$context_length" -gt 0 ]]; then
         pct=$((context_length * 100 / max_context))
@@ -133,39 +132,41 @@ if [[ -n "$transcript_path" && -f "$transcript_path" ]]; then
 
     bar=""
     for ((i=0; i<bar_width; i++)); do
-        bar_start=$((i * 10))
+        bar_start=$((i * 100 / bar_width))
         progress=$((pct - bar_start))
-        if [[ $progress -ge 8 ]]; then
+        threshold=$((100 / bar_width))
+        if [[ $progress -ge $((threshold * 3 / 4)) ]]; then
             bar+="${C_ACCENT}█${C_RESET}"
-        elif [[ $progress -ge 3 ]]; then
+        elif [[ $progress -ge $((threshold / 4)) ]]; then
             bar+="${C_ACCENT}▄${C_RESET}"
         else
             bar+="${C_BAR_EMPTY}░${C_RESET}"
         fi
     done
 
-    ctx="${bar} ${C_GRAY}${pct_prefix}${pct}% of ${max_k}k tokens"
+    ctx="${bar} ${C_GRAY}${pct_prefix}${pct}%/${max_k}k"
 else
     # Transcript not available yet - show baseline estimate
     baseline=20000
-    bar_width=10
+    bar_width=6
     pct=$((baseline * 100 / max_context))
     [[ $pct -gt 100 ]] && pct=100
 
     bar=""
     for ((i=0; i<bar_width; i++)); do
-        bar_start=$((i * 10))
+        bar_start=$((i * 100 / bar_width))
         progress=$((pct - bar_start))
-        if [[ $progress -ge 8 ]]; then
+        threshold=$((100 / bar_width))
+        if [[ $progress -ge $((threshold * 3 / 4)) ]]; then
             bar+="${C_ACCENT}█${C_RESET}"
-        elif [[ $progress -ge 3 ]]; then
+        elif [[ $progress -ge $((threshold / 4)) ]]; then
             bar+="${C_ACCENT}▄${C_RESET}"
         else
             bar+="${C_BAR_EMPTY}░${C_RESET}"
         fi
     done
 
-    ctx="${bar} ${C_GRAY}~${pct}% of ${max_k}k tokens"
+    ctx="${bar} ${C_GRAY}~${pct}%/${max_k}k"
 fi
 
 # Extract Jira ticket from branch name (e.g., task/PROJ-1435-description -> PROJ-1435)
@@ -183,9 +184,41 @@ if [[ -n "$branch" && -n "$JIRA_BASE_URL" && -n "$JIRA_PROJECT_KEYS" ]]; then
     fi
 fi
 
-# Build output: Model | Dir | Branch (uncommitted) | Jira | Context
-output="${C_ACCENT}${model}${C_GRAY} | 📁${dir}"
-[[ -n "$branch" ]] && output+=" | 🔀${branch} ${git_status}"
+# Truncate helper (preserves meaning with ellipsis)
+_trunc() {
+    local str="$1" max="$2"
+    if [[ ${#str} -gt $max ]]; then
+        printf '%s…' "${str:0:$((max-1))}"
+    else
+        printf '%s' "$str"
+    fi
+}
+
+# Calculate available space for dir + branch to prevent line wrap
+term_w=$(tput cols 2>/dev/null || echo 120)
+# Fixed overhead: model + separators + git_status + context bar (approx)
+ctx_plain="xxxxxx ${pct_prefix:-}${pct}%/${max_k}k"
+fixed_len=$(( ${#model} + 3 + 2 + 3 + ${#git_status} + 3 + ${#ctx_plain} + 2 ))
+[[ -n "$branch" ]] || fixed_len=$(( ${#model} + 3 + 2 + 3 + ${#ctx_plain} + 2 ))
+avail=$(( term_w - fixed_len ))
+[[ $avail -lt 10 ]] && avail=10
+
+if [[ -n "$branch" ]]; then
+    # Dir gets fixed small cap, branch gets the rest
+    dir_max=12
+    [[ ${#dir} -lt $dir_max ]] && dir_max=${#dir}
+    branch_max=$(( avail - dir_max ))
+    [[ $branch_max -lt 50 ]] && branch_max=50
+else
+    dir_max=$avail
+fi
+
+dir_display=$(_trunc "$dir" "$dir_max")
+branch_display=$(_trunc "$branch" "${branch_max:-40}")
+
+# Build output: Model | Dir | Branch (uncommitted) | Context
+output="${C_ACCENT}${model}${C_GRAY} | 📁${dir_display}"
+[[ -n "$branch" ]] && output+=" | 🔀${branch_display} ${git_status}"
 output+=" | ${ctx}${C_RESET}"
 
 printf '%b\n' "$output"
@@ -273,7 +306,7 @@ if [[ -n "$transcript_path" && -f "$transcript_path" ]]; then
     # Calculate visible length (without ANSI codes) - 10 chars for bar + content
     plain_output="${model} | 📁${dir}"
     [[ -n "$branch" ]] && plain_output+=" | 🔀${branch} ${git_status}"
-    plain_output+=" | xxxxxxxxxx ${pct}% of ${max_k}k tokens"
+    plain_output+=" | xxxxxxxxxx ${pct}%/${max_k}k"
     max_len=${#plain_output}
     last_user_msg=$(jq -rs '
         # Messages to skip (not useful as context)
